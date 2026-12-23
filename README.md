@@ -148,6 +148,19 @@ Example: <http://192.168.1.131:9798/guide.xml>
 Latest additions
  6/21/25 Update:
 
+## On-Demand Mode (optional)
+
+By default the stream is encoded around the clock. With `ON_DEMAND=true` it is encoded only while someone is watching. The browser stays running with the weather page loaded, so only screenshots and FFmpeg stop.
+
+	•  ON_DEMAND: Set to `true` to enable (default: false)
+
+	•  ON_DEMAND_IDLE_MINUTES: Stop encoding after this many minutes without a stream request (default: 5)
+
+- A request for the stream (`/stream/stream.m3u8` or a segment) starts the encoder. `/playlist.m3u`, `/guide.xml`, `/health` and `HEAD` requests do not.
+- The first request is held until the stream is playable, usually a few seconds.
+- All viewers share one encoder.
+- `/health` returns 200 while idle and includes `mode` and `state` (`idle`, `starting` or `streaming`). It returns 503 if the browser cannot be launched or the stream fails to start.
+
 ## Music Configuration
 
 - The application plays MP3 files from the `music` folder in the project root.

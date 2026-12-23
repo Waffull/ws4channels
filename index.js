@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const { PassThrough } = require('stream');
 const os = require('os');
+const onDemand = require('./ondemand');
 
 // Increase the process listener limit. Puppeteer registers process-level
 // exit/SIGINT/SIGTERM/SIGHUP listeners on every browser launch and does not
@@ -75,6 +76,7 @@ const VIEW_DIMENSIONS = (()=>{
 
 [OUTPUT_DIR, AUDIO_DIR, LOGO_DIR].forEach(dir => { if (!fs.existsSync(dir)) fs.mkdirSync(dir); });
 
+onDemand.install(app);
 app.use('/stream', express.static(OUTPUT_DIR));
 app.use('/logo', express.static(LOGO_DIR));
 
@@ -211,7 +213,8 @@ async function startBrowser(reason = 'initial startup') {
   try {
     browserRestartCount++;
     logTS(`Launching browser (launch #${browserRestartCount}, reason: ${reason})`);
-    if(browser) await browser.close().catch(()=>{});
+    // on-demand: close() on an already dead browser hangs for minutes, so skip it
+    if(browser && !(onDemand.enabled && !browser.isConnected())) await browser.close().catch(()=>{});
     browser = await puppeteer.launch({
       headless: true,
       args:[
@@ -389,7 +392,7 @@ function startSegmentWatchdog() {
 }
 
 async function startTranscoding() {
-  await startBrowser('initial startup');
+  if (!(onDemand.enabled && browser)) await startBrowser('initial startup');
   createAudioInputFile();
   scheduleBrowserRefresh();
 
@@ -408,11 +411,11 @@ async function startTranscoding() {
   ffmpegProc = ffmpeg()
     .input(ffmpegStream)
     .inputFormat('image2pipe')
-    .inputOptions([`-framerate ${FRAME_RATE}`,'-use_wallclock_as_timestamps 1'])
+    .inputOptions([`-framerate ${FRAME_RATE}`,'-use_wallclock_as_timestamps 1', ...onDemand.inputOptions])
     .input(path.join(__dirname,'audio_list.txt'))
     .inputOptions(['-f concat','-safe 0','-stream_loop -1','-vcodec png'])
     .complexFilter([`[0:v]scale=${VIEW_DIMENSIONS.width}:${VIEW_DIMENSIONS.height}[v]`,'[1:a]volume=0.5[a]'])
-    .outputOptions(['-map [v]','-map [a]','-fps_mode cfr',`-r ${FRAME_RATE}`,'-c:v libx264','-c:a aac','-b:a 128k','-preset ultrafast',`-g ${FRAME_RATE * HLS_SEGMENT_SECONDS}`,'-b:v 1000k','-f hls',`-hls_time ${HLS_SEGMENT_SECONDS}`,'-hls_list_size 2','-hls_flags delete_segments'])
+    .outputOptions(['-map [v]','-map [a]','-fps_mode cfr',`-r ${FRAME_RATE}`,'-c:v libx264','-c:a aac','-b:a 128k','-preset ultrafast',`-g ${FRAME_RATE * HLS_SEGMENT_SECONDS}`,'-b:v 1000k','-f hls',`-hls_time ${HLS_SEGMENT_SECONDS}`,'-hls_list_size 2','-hls_flags delete_segments', ...onDemand.outputOptions])
     .output(HLS_FILE)
     .on('start',(cmd)=>{ logTS(`Started FFmpeg - Version ${VERSION}`); setTimeout(()=>isStreamReady=true,HLS_SETUP_DELAY); })
     .on('stderr', line => {
@@ -464,6 +467,8 @@ async function startTranscoding() {
       totalScreenshotMs += elapsedMs;
       if (elapsedMs > maxScreenshotMs) maxScreenshotMs = elapsedMs;
 
+      if (!captureInterval) { isCapturing = false; return; } // stopped mid-screenshot
+
       const ok = ffmpegStream.write(screenshot);
       framesWritten++;
       if (!ok) canWrite = false; // wait for 'drain' before writing again
@@ -488,14 +493,15 @@ async function startTranscoding() {
   ffmpegProc.run();
 }
 
-async function stopTranscoding(){
+async function stopTranscoding({ keepBrowser = false } = {}){
   if(captureInterval) clearInterval(captureInterval);
   captureInterval=null; isStreamReady=false;
-  if(refreshTimer) clearInterval(refreshTimer);
-  refreshTimer=null;
+  if(refreshTimer && !keepBrowser) { clearInterval(refreshTimer); refreshTimer=null; }
   if(segmentWatchdogInterval) clearInterval(segmentWatchdogInterval);
   segmentWatchdogInterval=null;
   if(ffmpegProc) ffmpegProc.kill('SIGINT'); ffmpegProc=null;
+  canWrite=true;
+  if(keepBrowser) return;
   if(browser) await browser.close().catch(()=>{}); browser=null;
 }
 
@@ -543,7 +549,16 @@ console.log(`Version ${VERSION} | Running with ${cpus} CPU cores, ${memoryMB}MB 
 
 app.listen(STREAM_PORT, async ()=>{
   console.log(`Streaming server running on port ${STREAM_PORT}`);
-  await startTranscoding();
+  if (!onDemand.enabled) return startTranscoding();
+  await onDemand.start({
+    outputDir: OUTPUT_DIR,
+    hlsFile: HLS_FILE,
+    startBrowser,
+    startTranscoding,
+    stopTranscoding,
+    scheduleBrowserRefresh,
+    get: () => ({ browser, page, ffmpegProc, isRestartingBrowser }),
+  });
 });
 
 process.on('SIGINT', async ()=>{ console.log('SIGINT received'); await stopTranscoding(); process.exit(); });
