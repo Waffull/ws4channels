@@ -12,6 +12,8 @@ const IDLE_MINUTES = parseFloat(process.env.ON_DEMAND_IDLE_MINUTES) > 0
 
 const START_TIMEOUT_MS = 25000;
 const CHECK_INTERVAL_MS = 5000;
+// Let the page finish loading its data before pausing it.
+const FREEZE_AFTER_IDLE_MS = 60000;
 const BROWSER_PING_TIMEOUT_MS = 10000;
 const BROWSER_FAILURES_UNHEALTHY = 2;
 
@@ -32,6 +34,24 @@ let warm = false;          // the browser has loaded the page successfully
 let warming = null;        // promise for the browser launch in progress
 let browserFailures = 0;
 
+let idleSince = 0;
+let frozenPage = null;     // the page currently paused, if any
+let session = null;        // DevTools session used to pause it
+
+// Pause or resume the page. A paused page uses no CPU but stays loaded.
+async function setFrozen(frozen) {
+  const { page } = hooks.get();
+  if (frozen === (frozenPage === page)) return;
+  try {
+    if (frozen) session = await page.target().createCDPSession();
+    await session.send('Page.setWebLifecycleState', { state: frozen ? 'frozen' : 'active' });
+    frozenPage = frozen ? page : null;
+  } catch (err) {
+    log(`could not ${frozen ? 'pause' : 'resume'} the page: ${err.message}`);
+    frozenPage = null;
+  }
+}
+
 const isHealthy = () => !startFailed && browserFailures < BROWSER_FAILURES_UNHEALTHY;
 
 async function browserAlive() {
@@ -39,7 +59,8 @@ async function browserAlive() {
   if (!browser || !browser.isConnected() || !page || page.isClosed()) return false;
   let timer;
   const timeout = new Promise(resolve => { timer = setTimeout(resolve, BROWSER_PING_TIMEOUT_MS, false); });
-  const ping = page.evaluate(() => true).catch(() => false);
+  // A paused page cannot run script, so only ask the browser itself.
+  const ping = (frozenPage === page ? browser.version() : page.evaluate(() => true)).then(() => true, () => false);
   const alive = await Promise.race([ping, timeout]);
   clearTimeout(timer);
   return alive;
@@ -59,6 +80,7 @@ function warmBrowser(reason) {
         }
         await hooks.startBrowser(reason);
         warm = true;
+        idleSince = Date.now();
         browserFailures = 0;
       } catch (err) {
         warm = false;
@@ -86,6 +108,7 @@ function halt() {
   hooks.stopTranscoding({ keepBrowser: true });
   removeHlsFiles();
   state = 'idle';
+  idleSince = Date.now();
 }
 
 function removeHlsFiles() {
@@ -104,6 +127,7 @@ async function startStream() {
   try {
     if (warming) await warming;
     if (!warm || !(await browserAlive())) await warmBrowser('stream requested');
+    await setFrozen(false);
     removeHlsFiles();
     const browserWait = Date.now() - began;
     await hooks.startTranscoding();
@@ -190,7 +214,13 @@ async function start(indexHooks) {
     checking = true;
     try {
       if (!warm || !(await browserAlive())) await warmBrowser(warm ? 'idle browser not responding' : 'retry');
-      else browserFailures = 0;
+      else {
+        browserFailures = 0;
+        if (state === 'idle' && Date.now() - idleSince > FREEZE_AFTER_IDLE_MS) {
+          await setFrozen(true);
+          if (state !== 'idle') await setFrozen(false); // a viewer arrived meanwhile
+        }
+      }
     } catch {} finally {
       checking = false;
     }
