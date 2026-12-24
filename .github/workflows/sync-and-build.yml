@@ -1,0 +1,102 @@
+name: Sync upstream and build image
+
+# Fork-only workflow. Merges upstream master into this master, builds the image
+# and pushes it to ghcr.io. Any failure opens (or comments on) an issue.
+
+on:
+  schedule:
+    - cron: '37 9 * * *'
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+  issues: write
+  actions: write # to keep the schedule enabled
+
+concurrency:
+  group: sync-and-build
+
+env:
+  UPSTREAM: https://github.com/rice9797/ws4channels
+  IMAGE: ghcr.io/waffull/ws4channels
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # GitHub disables schedules after 60 days without activity; re-enabling
+      # the workflow on every run resets that clock.
+      - name: Keep the schedule enabled
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-and-build.yml/enable"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream master
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch "$UPSTREAM" master
+          before=$(git rev-parse HEAD)
+          if ! git merge --no-edit FETCH_HEAD; then
+            echo "::error::Merge conflict with upstream: $(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            exit 1
+          fi
+          # GITHUB_TOKEN cannot push workflow changes, and they need a review anyway.
+          if ! git diff --quiet "$before" HEAD -- .github/workflows; then
+            echo "::error::Upstream changed .github/workflows. Merge upstream by hand."
+            exit 1
+          fi
+
+      - name: Decide whether to build
+        id: tag
+        run: |
+          version=$(sed -n "s/^const VERSION = '\([0-9A-Za-z._-]*\)'.*/\1/p" index.js)
+          [ -n "$version" ] || { echo '::error::No VERSION found in index.js'; exit 1; }
+          tag="$version-ondemand.$(git rev-parse --short=7 HEAD)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "${{ github.token }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:$tag" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and test the image
+        if: steps.tag.outputs.build == 'true'
+        run: |
+          # Build from committed files only, so .git (and its token) stays out.
+          git archive HEAD | docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:${{ steps.tag.outputs.tag }}" -t "$IMAGE:latest" -
+          docker run --rm "$IMAGE:latest" sh -c 'node --check index.js && node --check ondemand.js && grep -q "onDemand.install(app)" index.js'
+
+      # Only after a good build, so a broken merge never lands on master.
+      - name: Push the merge
+        run: git push origin HEAD:master
+
+      - name: Push the image
+        if: steps.tag.outputs.build == 'true'
+        run: |
+          docker push "$IMAGE:${{ steps.tag.outputs.tag }}"
+          docker push "$IMAGE:latest"
+          echo "Pushed $IMAGE:${{ steps.tag.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report failure in an issue
+        if: failure()
+        run: |
+          title='Sync or image build failed'
+          body="Failed run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" --body "@$GITHUB_REPOSITORY_OWNER $body"
+          fi
