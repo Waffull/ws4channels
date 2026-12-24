@@ -150,7 +150,7 @@ Latest additions
 
 ## On-Demand Mode (optional)
 
-By default the stream is encoded around the clock. With `ON_DEMAND=true` it is encoded only while someone is watching. The browser stays running with the weather page loaded, so only screenshots and FFmpeg stop.
+By default the stream is encoded around the clock. With `ON_DEMAND=true` it is encoded only while someone is watching. The browser stays running with the weather page loaded, so only screenshots and FFmpeg stop. After a minute without viewers the page is also paused to save CPU.
 
 	•  ON_DEMAND: Set to `true` to enable (default: false)
 
